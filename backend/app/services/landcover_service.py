@@ -522,139 +522,348 @@ def create_landcover_preview(
 # MAIN PREDICTION
 # ============================================================
 
+
 def predict_landcover(
     input_path,
     output_path,
     analysis_id,
     output_dir,
 ):
+    """
+    Memory-efficient land-cover prediction.
+
+    Reads GeoTIFF data in small windows and performs
+    Random Forest prediction in batches.
+    """
+
+    os.makedirs(output_dir, exist_ok=True)
 
     model = load_model()
 
     # --------------------------------------------------------
-    # Read image
+    # SETTINGS
     # --------------------------------------------------------
 
-    with rasterio.open(
-        input_path
-    ) as src:
+    WINDOW_SIZE = 256
+    PREDICTION_BATCH_SIZE = 5000
+
+    # --------------------------------------------------------
+    # OPEN INPUT RASTER
+    # --------------------------------------------------------
+
+    with rasterio.open(input_path) as src:
 
         if src.count != 6:
-
             raise ValueError(
-                "Land-cover classification requires "
-                "exactly 6 bands in this order: "
+                "Land-cover classification requires exactly "
+                "6 bands in this order: "
                 "B2, B3, B4, B8, B11, B12."
             )
 
-        image = src.read().astype(
-            np.float32
-        )
+        height = src.height
+        width = src.width
+        total_pixels = height * width
 
         profile = src.profile.copy()
 
-        height = src.height
-        width = src.width
-
         bounds = {
-            "left": float(
-                src.bounds.left
-            ),
-            "bottom": float(
-                src.bounds.bottom
-            ),
-            "right": float(
-                src.bounds.right
-            ),
-            "top": float(
-                src.bounds.top
-            ),
+            "left": float(src.bounds.left),
+            "bottom": float(src.bounds.bottom),
+            "right": float(src.bounds.right),
+            "top": float(src.bounds.top),
         }
 
-    # --------------------------------------------------------
-    # Calculate spectral features
-    # --------------------------------------------------------
+        # ----------------------------------------------------
+        # OUTPUT ARRAYS
+        # ----------------------------------------------------
 
-    features = calculate_features(
-        image
-    )
-
-    flat_features = features.reshape(
-        -1,
-        len(FEATURES),
-    )
-
-    print(
-        f"Predicting "
-        f"{flat_features.shape[0]:,} pixels..."
-    )
-
-    feature_df = pd.DataFrame(
-        flat_features,
-        columns=FEATURES,
-    )
-
-    # --------------------------------------------------------
-    # Prediction
-    # --------------------------------------------------------
-
-    predictions = model.predict(
-        feature_df
-    )
-
-    # --------------------------------------------------------
-    # Probability / confidence
-    # --------------------------------------------------------
-
-    if hasattr(
-        model,
-        "predict_proba",
-    ):
-
-        probabilities = model.predict_proba(
-            feature_df
+        prediction_map = np.zeros(
+            (height, width), dtype=np.uint8
         )
 
-        confidence = np.max(
-            probabilities,
-            axis=1,
-        ).astype(
-            np.float32
+        confidence_map = np.zeros(
+            (height, width), dtype=np.float32
         )
 
-    else:
-
-        # Fallback for estimators without
-        # predict_proba.
-        confidence = np.ones(
-            len(predictions),
-            dtype=np.float32,
+        ndvi = np.zeros(
+            (height, width), dtype=np.float32
         )
 
-    prediction_map = predictions.reshape(
-        height,
-        width,
-    ).astype(
-        np.uint8
-    )
+        ndwi = np.zeros(
+            (height, width), dtype=np.float32
+        )
 
-    confidence_map = confidence.reshape(
-        height,
-        width,
-    )
+        ndbi = np.zeros(
+            (height, width), dtype=np.float32
+        )
+
+        # ----------------------------------------------------
+        # OUTPUT FILE PATHS
+        # ----------------------------------------------------
+
+        prediction_profile = profile.copy()
+        prediction_profile.update(
+            count=1,
+            dtype="uint8",
+            compress="lzw",
+            nodata=255,
+        )
+
+        confidence_path = os.path.join(
+            output_dir,
+            f"{analysis_id}_confidence.tif",
+        )
+
+        confidence_profile = profile.copy()
+        confidence_profile.update(
+            count=1,
+            dtype="float32",
+            compress="lzw",
+            nodata=-9999,
+        )
+
+        water_path = os.path.join(
+            output_dir,
+            f"{analysis_id}_water.tif",
+        )
+
+        water_profile = profile.copy()
+        water_profile.update(
+            count=1,
+            dtype="uint8",
+            compress="lzw",
+            nodata=255,
+        )
+
+        # ----------------------------------------------------
+        # WINDOW-BASED PREDICTION
+        # ----------------------------------------------------
+
+        with rasterio.open(
+            output_path,
+            "w",
+            **prediction_profile,
+        ) as prediction_dst, rasterio.open(
+            confidence_path,
+            "w",
+            **confidence_profile,
+        ) as confidence_dst, rasterio.open(
+            water_path,
+            "w",
+            **water_profile,
+        ) as water_dst:
+
+            for yoff in range(0, height, WINDOW_SIZE):
+
+                for xoff in range(0, width, WINDOW_SIZE):
+
+                    window_width = min(
+                        WINDOW_SIZE,
+                        width - xoff,
+                    )
+
+                    window_height = min(
+                        WINDOW_SIZE,
+                        height - yoff,
+                    )
+
+                    window = rasterio.windows.Window(
+                        xoff,
+                        yoff,
+                        window_width,
+                        window_height,
+                    )
+
+                    # Read only this small raster window.
+                    image = src.read(
+                        window=window
+                    ).astype(np.float32)
+
+                    # Calculate spectral features.
+                    features = calculate_features(image)
+
+                    local_height = window_height
+                    local_width = window_width
+
+                    flat_features = features.reshape(
+                        -1,
+                        len(FEATURES),
+                    )
+
+                    pixel_count = len(flat_features)
+
+                    local_predictions = np.empty(
+                        pixel_count,
+                        dtype=np.uint8,
+                    )
+
+                    local_confidence = np.empty(
+                        pixel_count,
+                        dtype=np.float32,
+                    )
+
+                    # Predict in smaller batches.
+                    for start in range(
+                        0,
+                        pixel_count,
+                        PREDICTION_BATCH_SIZE,
+                    ):
+
+                        end = min(
+                            start + PREDICTION_BATCH_SIZE,
+                            pixel_count,
+                        )
+
+                        batch = pd.DataFrame(
+                            flat_features[start:end],
+                            columns=FEATURES,
+                        )
+
+                        batch_predictions = model.predict(
+                            batch
+                        )
+
+                        local_predictions[start:end] = (
+                            batch_predictions.astype(np.uint8)
+                        )
+
+                        if hasattr(model, "predict_proba"):
+
+                            probabilities = model.predict_proba(
+                                batch
+                            )
+
+                            local_confidence[start:end] = (
+                                np.max(
+                                    probabilities,
+                                    axis=1,
+                                ).astype(np.float32)
+                            )
+
+                            del probabilities
+
+                        else:
+
+                            local_confidence[start:end] = 1.0
+
+                        del batch
+                        del batch_predictions
+
+                    # Reshape window outputs.
+                    prediction_block = local_predictions.reshape(
+                        local_height,
+                        local_width,
+                    )
+
+                    confidence_block = local_confidence.reshape(
+                        local_height,
+                        local_width,
+                    )
+
+                    ndvi_block = features[:, :, 6]
+                    ndwi_block = features[:, :, 7]
+                    ndbi_block = features[:, :, 8]
+
+                    # Water classification.
+                    water_block = np.zeros(
+                        (local_height, local_width),
+                        dtype=np.uint8,
+                    )
+
+                    water_block[
+                        ndwi_block >= WATER_POSSIBLE_THRESHOLD
+                    ] = 1
+
+                    water_block[
+                        ndwi_block >= WATER_HIGH_CONFIDENCE_THRESHOLD
+                    ] = 2
+
+                    # Save window in output arrays.
+                    row_slice = slice(
+                        yoff,
+                        yoff + local_height,
+                    )
+
+                    col_slice = slice(
+                        xoff,
+                        xoff + local_width,
+                    )
+
+                    prediction_map[
+                        row_slice, col_slice
+                    ] = prediction_block
+
+                    confidence_map[
+                        row_slice, col_slice
+                    ] = confidence_block
+
+                    ndvi[
+                        row_slice, col_slice
+                    ] = ndvi_block
+
+                    ndwi[
+                        row_slice, col_slice
+                    ] = ndwi_block
+
+                    ndbi[
+                        row_slice, col_slice
+                    ] = ndbi_block
+
+                    # Write directly to GeoTIFF files.
+                    prediction_dst.write(
+                        prediction_block,
+                        1,
+                        window=window,
+                    )
+
+                    confidence_dst.write(
+                        confidence_block,
+                        1,
+                        window=window,
+                    )
+
+                    water_dst.write(
+                        water_block,
+                        1,
+                        window=window,
+                    )
+
+                    print(
+                        f"Processed window: "
+                        f"x={xoff}, y={yoff}"
+                    )
+
+                    del image
+                    del features
+                    del flat_features
+                    del local_predictions
+                    del local_confidence
+                    del prediction_block
+                    del confidence_block
+                    del ndvi_block
+                    del ndwi_block
+                    del ndbi_block
+                    del water_block
+
+            # Preserve GeoTIFF class metadata.
+            for class_id, class_name in CLASS_NAMES.items():
+                prediction_dst.update_tags(
+                    **{
+                        f"class_{class_id}": class_name
+                    }
+                )
+
+            water_dst.update_tags(
+                water_possible_threshold=(
+                    WATER_POSSIBLE_THRESHOLD
+                ),
+                water_high_confidence_threshold=(
+                    WATER_HIGH_CONFIDENCE_THRESHOLD
+                ),
+            )
 
     # --------------------------------------------------------
-    # Spectral maps
-    # --------------------------------------------------------
-
-    ndvi = features[:, :, 6]
-
-    ndwi = features[:, :, 7]
-
-    ndbi = features[:, :, 8]
-
-    # --------------------------------------------------------
-    # Water intelligence
+    # WATER INTELLIGENCE
     # --------------------------------------------------------
 
     water_possible = (
@@ -665,266 +874,83 @@ def predict_landcover(
         ndwi >= WATER_HIGH_CONFIDENCE_THRESHOLD
     )
 
-    total_pixels = (
-        height * width
-    )
-
     possible_water_pixels = int(
-        np.count_nonzero(
-            water_possible
-        )
+        np.count_nonzero(water_possible)
     )
 
     high_water_pixels = int(
-        np.count_nonzero(
-            water_high
-        )
+        np.count_nonzero(water_high)
     )
 
     possible_water_percentage = (
-        possible_water_pixels
-        /
-        total_pixels
+        possible_water_pixels / total_pixels
     ) * 100
 
     high_water_percentage = (
-        high_water_pixels
-        /
-        total_pixels
+        high_water_pixels / total_pixels
     ) * 100
 
     # --------------------------------------------------------
-    # ML water agreement
+    # ML WATER AGREEMENT
     # --------------------------------------------------------
 
-    ml_water_mask = (
-        prediction_map == 6
-    )
+    ml_water_mask = prediction_map == 6
 
     ml_water_pixels = int(
-        np.count_nonzero(
-            ml_water_mask
-        )
+        np.count_nonzero(ml_water_mask)
     )
 
     ml_water_percentage = (
-        ml_water_pixels
-        /
-        total_pixels
+        ml_water_pixels / total_pixels
     ) * 100
-
-    spectral_ml_agreement = np.logical_and(
-        ml_water_mask,
-        water_high,
-    )
 
     agreement_pixels = int(
         np.count_nonzero(
-            spectral_ml_agreement
+            ml_water_mask & water_high
         )
     )
 
     water_agreement_percentage = (
-        agreement_pixels
-        /
-        max(
-            ml_water_pixels,
-            1,
-        )
+        agreement_pixels / max(ml_water_pixels, 1)
     ) * 100
 
     # --------------------------------------------------------
-    # Confidence statistics
+    # CONFIDENCE STATISTICS
     # --------------------------------------------------------
 
     mean_confidence = float(
-        np.mean(
-            confidence_map
-        )
+        np.mean(confidence_map)
     )
 
     median_confidence = float(
-        np.median(
-            confidence_map
-        )
+        np.median(confidence_map)
     )
 
     low_confidence_percentage = float(
-        np.mean(
-            confidence_map < 0.60
-        )
-        * 100
+        np.mean(confidence_map < 0.60) * 100
     )
 
     high_confidence_percentage = float(
-        np.mean(
-            confidence_map >= 0.80
-        )
-        * 100
+        np.mean(confidence_map >= 0.80) * 100
     )
 
     # --------------------------------------------------------
-    # Save prediction GeoTIFF
+    # PREVIEW FILES
     # --------------------------------------------------------
-
-    prediction_profile = profile.copy()
-
-    prediction_profile.update(
-        count=1,
-        dtype="uint8",
-        compress="lzw",
-        nodata=255,
-    )
-
-    with rasterio.open(
-        output_path,
-        "w",
-        **prediction_profile,
-    ) as dst:
-
-        dst.write(
-            prediction_map,
-            1,
-        )
-
-        for (
-            class_id,
-            class_name,
-        ) in CLASS_NAMES.items():
-
-            dst.update_tags(
-                **{
-                    f"class_{class_id}":
-                    class_name
-                }
-            )
-
-    # --------------------------------------------------------
-    # Confidence GeoTIFF
-    # --------------------------------------------------------
-
-    confidence_filename = (
-        f"{analysis_id}_confidence.tif"
-    )
-
-    confidence_path = os.path.join(
-        output_dir,
-        confidence_filename,
-    )
-
-    confidence_profile = profile.copy()
-
-    confidence_profile.update(
-        count=1,
-        dtype="float32",
-        compress="lzw",
-        nodata=-9999,
-    )
-
-    with rasterio.open(
-        confidence_path,
-        "w",
-        **confidence_profile,
-    ) as dst:
-
-        dst.write(
-            confidence_map.astype(
-                np.float32
-            ),
-            1,
-        )
-
-    # --------------------------------------------------------
-    # Water GeoTIFF
-    #
-    # 0 = non-water
-    # 1 = possible water
-    # 2 = high-confidence water
-    # --------------------------------------------------------
-
-    water_filename = (
-        f"{analysis_id}_water.tif"
-    )
-
-    water_path = os.path.join(
-        output_dir,
-        water_filename,
-    )
-
-    water_map = np.zeros(
-        (
-            height,
-            width,
-        ),
-        dtype=np.uint8,
-    )
-
-    water_map[
-        water_possible
-    ] = 1
-
-    water_map[
-        water_high
-    ] = 2
-
-    water_profile = profile.copy()
-
-    water_profile.update(
-        count=1,
-        dtype="uint8",
-        compress="lzw",
-        nodata=255,
-    )
-
-    with rasterio.open(
-        water_path,
-        "w",
-        **water_profile,
-    ) as dst:
-
-        dst.write(
-            water_map,
-            1,
-        )
-
-        dst.update_tags(
-            water_possible_threshold=(
-                WATER_POSSIBLE_THRESHOLD
-            ),
-            water_high_confidence_threshold=(
-                WATER_HIGH_CONFIDENCE_THRESHOLD
-            ),
-        )
-
-    # --------------------------------------------------------
-    # Preview files
-    # --------------------------------------------------------
-
-    prediction_preview_filename = (
-        f"{analysis_id}_landcover.png"
-    )
-
-    confidence_preview_filename = (
-        f"{analysis_id}_confidence.png"
-    )
-
-    water_preview_filename = (
-        f"{analysis_id}_water.png"
-    )
 
     prediction_preview_path = os.path.join(
         output_dir,
-        prediction_preview_filename,
+        f"{analysis_id}_landcover.png",
     )
 
     confidence_preview_path = os.path.join(
         output_dir,
-        confidence_preview_filename,
+        f"{analysis_id}_confidence.png",
     )
 
     water_preview_path = os.path.join(
         output_dir,
-        water_preview_filename,
+        f"{analysis_id}_water.png",
     )
 
     create_landcover_preview(
@@ -945,29 +971,25 @@ def predict_landcover(
     )
 
     # --------------------------------------------------------
-    # Save interactive pixel data
+    # INTERACTIVE PIXEL DATA
     # --------------------------------------------------------
-
-    inspect_filename = (
-        f"{analysis_id}_inspect.npz"
-    )
 
     inspect_path = os.path.join(
         output_dir,
-        inspect_filename,
+        f"{analysis_id}_inspect.npz",
     )
 
     np.savez_compressed(
         inspect_path,
         prediction=prediction_map,
         confidence=confidence_map,
-        ndvi=ndvi.astype(np.float32),
-        ndwi=ndwi.astype(np.float32),
-        ndbi=ndbi.astype(np.float32),
+        ndvi=ndvi,
+        ndwi=ndwi,
+        ndbi=ndbi,
     )
 
     # --------------------------------------------------------
-    # Class statistics
+    # CLASS STATISTICS
     # --------------------------------------------------------
 
     unique, counts = np.unique(
@@ -977,165 +999,91 @@ def predict_landcover(
 
     classes = []
 
-    for (
-        class_id,
-        count,
-    ) in zip(
-        unique,
-        counts,
-    ):
+    for class_id, count in zip(unique, counts):
 
-        class_id = int(
-            class_id
-        )
-
-        count = int(
-            count
-        )
+        class_id = int(class_id)
+        count = int(count)
 
         if class_id not in CLASS_NAMES:
             continue
 
+        class_mask = prediction_map == class_id
+
         percentage = (
-            count
-            /
-            total_pixels
+            count / total_pixels
         ) * 100
 
         class_confidence = float(
-            np.mean(
-                confidence_map[
-                    prediction_map
-                    == class_id
-                ]
-            )
+            np.mean(confidence_map[class_mask])
         )
 
-        classes.append(
-            {
-                "class_id": class_id,
-                "class_name": CLASS_NAMES[
-                    class_id
-                ],
-                "pixel_count": count,
-                "percentage": round(
-                    percentage,
-                    2,
-                ),
-                "mean_confidence": round(
-                    class_confidence,
-                    4,
-                ),
-            }
-        )
+        classes.append({
+            "class_id": class_id,
+            "class_name": CLASS_NAMES[class_id],
+            "pixel_count": count,
+            "percentage": round(percentage, 2),
+            "mean_confidence": round(
+                class_confidence,
+                4,
+            ),
+        })
 
     # --------------------------------------------------------
-    # Result
+    # RESULT
     # --------------------------------------------------------
 
     return {
+        "analysis_id": analysis_id,
+        "prediction_file": output_path,
+        "confidence_file": confidence_path,
+        "water_file": water_path,
+        "prediction_preview": prediction_preview_path,
+        "confidence_preview": confidence_preview_path,
+        "water_preview": water_preview_path,
+        "inspect_file": inspect_path,
+        "width": width,
+        "height": height,
+        "bounds": bounds,
 
-        "analysis_id":
-            analysis_id,
+        "mean_confidence": round(
+            mean_confidence, 4
+        ),
 
-        "prediction_file":
-            output_path,
+        "median_confidence": round(
+            median_confidence, 4
+        ),
 
-        "confidence_file":
-            confidence_path,
+        "high_confidence_percentage": round(
+            high_confidence_percentage, 2
+        ),
 
-        "water_file":
-            water_path,
-
-        "prediction_preview":
-            prediction_preview_path,
-
-        "confidence_preview":
-            confidence_preview_path,
-
-        "water_preview":
-            water_preview_path,
-
-        "inspect_file":
-            inspect_path,
-
-        "width":
-            width,
-
-        "height":
-            height,
-
-        "bounds":
-            bounds,
-
-        "mean_confidence":
-            round(
-                mean_confidence,
-                4,
-            ),
-
-        "median_confidence":
-            round(
-                median_confidence,
-                4,
-            ),
-
-        "high_confidence_percentage":
-            round(
-                high_confidence_percentage,
-                2,
-            ),
-
-        "low_confidence_percentage":
-            round(
-                low_confidence_percentage,
-                2,
-            ),
+        "low_confidence_percentage": round(
+            low_confidence_percentage, 2
+        ),
 
         "water_intelligence": {
-
-            "ndwi_possible_threshold":
-                WATER_POSSIBLE_THRESHOLD,
-
-            "ndwi_high_confidence_threshold":
-                WATER_HIGH_CONFIDENCE_THRESHOLD,
-
-            "possible_water_pixels":
-                possible_water_pixels,
-
-            "possible_water_percentage":
-                round(
-                    possible_water_percentage,
-                    2,
-                ),
-
-            "high_confidence_water_pixels":
-                high_water_pixels,
-
-            "high_confidence_water_percentage":
-                round(
-                    high_water_percentage,
-                    2,
-                ),
-
-            "ml_water_pixels":
-                ml_water_pixels,
-
-            "ml_water_percentage":
-                round(
-                    ml_water_percentage,
-                    2,
-                ),
-
-            "ml_water_spectral_agreement":
-                round(
-                    water_agreement_percentage,
-                    2,
-                ),
+            "ndwi_possible_threshold": WATER_POSSIBLE_THRESHOLD,
+            "ndwi_high_confidence_threshold": (
+                WATER_HIGH_CONFIDENCE_THRESHOLD
+            ),
+            "possible_water_pixels": possible_water_pixels,
+            "possible_water_percentage": round(
+                possible_water_percentage, 2
+            ),
+            "high_confidence_water_pixels": high_water_pixels,
+            "high_confidence_water_percentage": round(
+                high_water_percentage, 2
+            ),
+            "ml_water_pixels": ml_water_pixels,
+            "ml_water_percentage": round(
+                ml_water_percentage, 2
+            ),
+            "ml_water_spectral_agreement": round(
+                water_agreement_percentage, 2
+            ),
         },
 
-        "classes":
-            classes,
+        "classes": classes,
     }
 
 
